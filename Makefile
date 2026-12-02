@@ -1,5 +1,5 @@
 .PHONY: create_data test test_identity_rsu test_rsu_only test_late_fusion_rsu train_rsu_centric \
-        train_selector train_selector_smoke clean_selector
+        train_selector train_selector_smoke clean_selector gui
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 # V2X-Sim-2 raw dataset root
@@ -274,3 +274,14 @@ train_rsu_centric:
 	--max_agents $(max_agents) \
 	--patience   $(train_patience) \
 	--amp
+
+# ── GUI ──────────────────────────────────────────────────────────────────────
+# Interactive Streamlit GUI for scene/strategy exploration.
+# Runs on localhost:8501 by default.  Pass PORT=XXXX to override.
+PORT ?= 8501
+
+gui:
+	streamlit run gui/app.py \
+	--server.port $(PORT) \
+	--server.headless true \
+	--theme.base dark

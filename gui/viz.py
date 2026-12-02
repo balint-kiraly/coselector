@@ -159,10 +159,13 @@ def draw_bev_detection(
     ax.set_facecolor("#0d0d1a")
 
     # ── BEV occupancy as background ──────────────────────────────────────────
-    # Display with correct physical extent.
-    # In the stored BEV the axes convention after rot90 is:
-    #   rows (axis 0, top→bottom) → Y axis  (y_max → y_min)
-    #   cols (axis 1, left→right) → X axis  (x_min → x_max)
+    # After bev_builder's rot90(k=3) + permute(0,1,3,4,2) + squeeze + max-over-Z,
+    # bev_img is shaped (Y_bins, X_bins_inverted):
+    #   axis 0 (rows) = physical Y  — correct, Y_min at row 0
+    #   axis 1 (cols) = physical X  — REVERSED (col 0 → x_max, col N → x_min)
+    # Flip cols so that col 0 → x_min and col N → x_max, matching both the
+    # extent=[x_min,x_max,...] labelling and the scene overview's X convention.
+    bev_img_disp = np.fliplr(bev_img)   # (Y_bins, X_bins_inv) → (Y_bins, X_bins)
     extent = [
         float(area_extents[0, 0]),  # x left
         float(area_extents[0, 1]),  # x right
@@ -170,7 +173,7 @@ def draw_bev_detection(
         float(area_extents[1, 1]),  # y top
     ]
     ax.imshow(
-        bev_img,
+        bev_img_disp,
         cmap="Blues",
         origin="lower",   # row 0 = y_min at bottom; matches physical coords
         extent=extent,

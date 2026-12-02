@@ -37,9 +37,10 @@ from coperception.utils.detection_util import cal_local_mAP
 from coperception.utils.mean_ap import eval_map
 
 from data_utils.build_state_features import build_state_features
-from data_utils.cost_model import CostConfig, CostScenario, compute_cost
+from data_utils.cost_model import CostConfig, MEASURED_LIDAR_SIZE_MB, compute_cost
 from data_utils.state_index import StateIndex
 from selection.bev_builder import assemble_detection_inputs
+from selection.models import AgentSelectorMLP
 from selection.policy import select_agents_from_metadata, SelectionMethod
 
 # ── default paths ─────────────────────────────────────────────────────────────
@@ -131,6 +132,40 @@ def load_state_index(state_path: str):
     return StateIndex.from_fs(state_path)
 
 
+@st.cache_resource(show_spinner="Loading selector model…")
+def load_selector_model(model_path: str):
+    """Load a trained AgentSelectorMLP from a checkpoint file.
+
+    Supports two checkpoint formats:
+      - Raw state_dict (saved via ``torch.save(model.state_dict(), path)``)
+      - Wrapped dict   (saved via ``torch.save({"model": state_dict, ...}, path)``)
+
+    Returns None (triggering identity fallback) if the file is missing, unreadable,
+    or was trained with a feature dimension that does not match what
+    ``select_ml_model`` currently feeds the model (ML_DIM engineered features).
+    """
+    if not model_path or not os.path.isfile(model_path):
+        return None
+    try:
+        from data_utils.build_state_features import ML_DIM
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        ckpt = torch.load(model_path, map_location="cpu")
+        state_dict = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+        # Infer expected input_dim from the saved first-layer weights
+        input_dim = state_dict["net.0.weight"].shape[1]
+        if input_dim != ML_DIM:
+            # Checkpoint was trained on a different feature set than what
+            # select_ml_model currently provides (ML_DIM engineered features).
+            # Return None so the GUI falls back to identity with a clear warning.
+            return None
+        selector = AgentSelectorMLP(input_dim=input_dim)
+        selector.load_state_dict(state_dict)
+        selector.to(device).eval()
+        return selector
+    except Exception:
+        return None
+
+
 def get_frames_for_scene(frames: list, scene_id: int) -> list[int]:
     """Return sorted frame IDs available for a given scene."""
     return sorted(f for s, f in frames if s == scene_id)
@@ -171,6 +206,8 @@ def run_frame_inference(
     data_path: str = DEFAULT_DATA_PATH,
     state_path: str = DEFAULT_STATE_PATH,
     ckpt_path: str = DEFAULT_CKPT_PATH,
+    ml_model_path: str = "",
+    ml_threshold: float = 0.5,
 ) -> dict | None:
     """
     Run one frame through the full pipeline:
@@ -255,10 +292,24 @@ def run_frame_inference(
         sel_kwargs["K"] = k
     elif strategy == "bandwidth":
         sel_kwargs["budget_bytes"] = int(budget_mb * 1024 * 1024)
-        sel_kwargs["bev_list"] = padded_voxel_point_list
+        # select_bandwidth_aware iterates bev_list[i] where i is the state-feature
+        # row index, so the list must be ordered by state-feature row (i.e. by
+        # metas[i].agent_id), NOT by raw dataset agent index.
+        sel_kwargs["bev_list"] = [
+            padded_voxel_point_list[m.agent_id] for m in metas
+        ]
+    elif strategy == "ml_model":
+        selector = load_selector_model(ml_model_path)
+        if selector is None:
+            # No model loaded — fall back to identity and warn via return value
+            strategy = "identity"
+        else:
+            sel_kwargs["model"] = selector
+            sel_kwargs["threshold"] = ml_threshold
 
+    strategy_used = strategy   # may have been changed to "identity" above
     selected_state_indices = select_agents_from_metadata(
-        state_feats, method=SelectionMethod(strategy), **sel_kwargs
+        state_feats, method=SelectionMethod(strategy_used), **sel_kwargs
     )
     # Map state-feature indices → dataset agent indices
     selected_indices = [
@@ -297,54 +348,74 @@ def run_frame_inference(
     except Exception:
         pass
 
-    with torch.no_grad():
-        data = assemble_detection_inputs(
-            config,
-            _sel(padded_voxel_point_list),
-            _sel(teacher_bev_list),
-            assemble_labels,
-            assemble_reg_target,
-            assemble_reg_mask,
-            assemble_anchors_map,
-            assemble_vis_maps,
-            _sel(target_agent_id_list),
-            _sel(num_agent_list),
-            trans_sel,
-            device,
-        )
+    # Pre-flush any stale GPU allocations from a previous run (e.g. after
+    # Streamlit experimental_rerun during playback) before allocating new ones.
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
 
-        # Timed forward pass
-        if device.type == "cuda":
-            torch.cuda.synchronize()
-        t0 = time.perf_counter()
-        _, _, _, result = fafmodule.predict_all(data, 1, num_agent=1)
-        if device.type == "cuda":
-            torch.cuda.synchronize()
-        inference_time_ms = (time.perf_counter() - t0) * 1000.0
-
-    # Release GPU tensors immediately — prevents CUDA memory accumulation
-    # across playback frames and ensures a clean state if an error occurs.
-    # BEV numpy copy is taken below before this point; result is CPU after
-    # predict_all decoding, so nothing useful is lost.
+    data = None
+    bev_np_raw = None
+    result = None
+    inference_time_ms = 0.0
     try:
-        bev_np_raw = data["bev_seq"].squeeze().cpu().numpy()
+        with torch.no_grad():
+            data = assemble_detection_inputs(
+                config,
+                _sel(padded_voxel_point_list),
+                _sel(teacher_bev_list),
+                assemble_labels,
+                assemble_reg_target,
+                assemble_reg_mask,
+                assemble_anchors_map,
+                assemble_vis_maps,
+                _sel(target_agent_id_list),
+                _sel(num_agent_list),
+                trans_sel,
+                device,
+            )
+
+            # Grab the BEV image before any cleanup
+            try:
+                bev_np_raw = data["bev_seq"].squeeze().cpu().numpy()
+            except Exception:
+                bev_np_raw = None
+
+            # Timed forward pass
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            _, _, _, result = fafmodule.predict_all(data, 1, num_agent=1)
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            inference_time_ms = (time.perf_counter() - t0) * 1000.0
+    finally:
+        # Always release GPU tensors — runs even if predict_all raises OOM.
         del data
         if device.type == "cuda":
             torch.cuda.empty_cache()
-    except Exception:
-        bev_np_raw = None
 
     # ── communication cost (custom weights from UI) ───────────────────────────
+    # Convert sidebar "upload latency per agent (ms)" to link_rate_Mbps for the
+    # new cost model: upload_ms = lidar_size_MB * 8e6 / link_bps * 1000
+    # → link_rate_Mbps = MEASURED_LIDAR_SIZE_MB * 8 * 1000 / upload_lat_ms
+    link_rate_Mbps = max(0.1, MEASURED_LIDAR_SIZE_MB * 8.0 * 1000.0
+                         / max(upload_lat_ms, 1.0))
     cost_cfg = CostConfig(
         alpha_bw=alpha_bw,
         alpha_lat=alpha_lat,
-        lat_upload_per_agent_ms=upload_lat_ms,
+        link_rate_Mbps=link_rate_Mbps,
     )
     comm_cost = compute_cost(
         n_selected=len(selected_indices),
+        inference_ms=inference_time_ms,
+        inference_energy_J=0.0,
         config=cost_cfg,
-        bev_size_bytes=bev_byte_size,
-        inference_time_ms=inference_time_ms,
+    )
+    # combined_cost: simple weighted formula — the new model normalises against
+    # max values that require a calibration run; skip normalisation for GUI display.
+    combined_cost = (
+        alpha_bw * comm_cost.bandwidth_MB
+        + alpha_lat * (comm_cost.latency_total_ms / 1000.0)
     )
 
     # ── vehicle positions in RSU frame ────────────────────────────────────────
@@ -436,14 +507,15 @@ def run_frame_inference(
         # ── metrics ──────────────────────────────────────────────────────────
         "inference_time_ms":  inference_time_ms,
         "payload_mb":         comm_cost.bandwidth_MB,
-        "upload_latency_ms":  comm_cost.latency_upload_ms,
+        "upload_latency_ms":  comm_cost.upload_ms,
         "total_latency_ms":   comm_cost.latency_total_ms,
-        "combined_cost":      comm_cost.combined_cost,
+        "combined_cost":      combined_cost,
         "frame_ap05":         frame_ap05,          # AP@0.5 for this frame only
         "frame_ap07":         frame_ap07,
         "mAP_temp":           mAP_temp,            # for cal_local_mAP in app
         "scene_id":           scene_id,
         "frame_id":           frame_id,
+        "strategy_used":      strategy_used,  # may differ from requested if fallback occurred
     }
 
 

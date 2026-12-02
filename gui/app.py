@@ -139,10 +139,19 @@ with st.sidebar:
     strategy = st.selectbox("Strategy", list(STRATEGY_LABELS.keys()),
                              format_func=lambda s: STRATEGY_LABELS[s])
     k, budget_mb = 3, 2.0
+    ml_model_path, ml_threshold = "", 0.5
     if strategy in ("closest_k", "velocity", "heuristic"):
         k = st.slider("K (agents)", 1, 5, 3)
     if strategy == "bandwidth":
         budget_mb = st.slider("Budget (MB)", 0.1, 20.0, 2.0, 0.1)
+    if strategy == "ml_model":
+        ml_model_path = st.text_input(
+            "Selector model (.pth)",
+            value="/mnt/10TB/balintkiraly/checkpoints/selector_models/agent_selector.pth",
+            help="Path to a trained AgentSelectorMLP checkpoint",
+        )
+        ml_threshold = st.slider("Selection threshold", 0.1, 0.9, 0.5, 0.05,
+                                  help="Agents with sigmoid(score) > threshold are selected")
 
     st.divider()
 
@@ -222,7 +231,8 @@ else:
     active_frame = frame_id
 
 current_key = (scene_id, active_frame, strategy, k, budget_mb,
-               score_thresh, alpha_bw, alpha_lat, upload_lat)
+               score_thresh, alpha_bw, alpha_lat, upload_lat,
+               ml_model_path, ml_threshold)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Run inference (single frame or playback tick)
@@ -249,10 +259,21 @@ if run_needed:
                 data_path=data_path,
                 state_path=state_path,
                 ckpt_path=ckpt_path,
+                ml_model_path=ml_model_path,
+                ml_threshold=ml_threshold,
             )
             if result is not None:
                 st.session_state.last_result = result
                 st.session_state.last_key    = current_key
+
+                # Warn if ml_model fell back to identity
+                if (strategy == "ml_model"
+                        and result.get("strategy_used") == "identity"):
+                    st.warning(
+                        "⚠️ No valid selector model found — fell back to **identity** "
+                        "(all agents). Set a valid .pth path in the sidebar.",
+                        icon="⚠️",
+                    )
 
                 # Accumulate mAP data
                 try:
@@ -516,7 +537,7 @@ STRATEGY_HELP = {
     "velocity":  "**Fastest K** — selects K highest-speed vehicles. Fast movers observe the most scene change and provide fresh viewpoints.",
     "heuristic": "**Coverage** — greedy angular-diversity: each next pick maximises the min bearing angle from already-selected vehicles.",
     "bandwidth": "**Bandwidth-aware** — greedy budget-constrained: admits the smallest-payload vehicles first until the byte budget is exhausted.",
-    "ml_model":  "**ML model** — MLP scores each vehicle; those above threshold are selected. Falls back to identity if no model is loaded.",
+    "ml_model":  "**ML model** — trained AgentSelectorMLP scores each vehicle; those with sigmoid(score) > threshold are selected. Provide a .pth checkpoint path in the sidebar. Falls back to identity (all agents) if no valid model is found.",
 }
 with st.expander("ℹ️ Strategy explanation", expanded=False):
     st.markdown(STRATEGY_HELP.get(strategy, ""))
